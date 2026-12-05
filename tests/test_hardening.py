@@ -42,6 +42,26 @@ def test_shell_environment_policy_filtering():
     assert only == {"NORMAL_VAR": "ok"}
 
 
+def test_shellenv_finds_bash_or_sh_on_path(monkeypatch):
+    monkeypatch.setattr(shellenv.shutil, "which", lambda name: "/usr/bin/bash" if name == "bash" else None)
+    assert shellenv.bash() == "/usr/bin/bash"
+    monkeypatch.setattr(shellenv.shutil, "which", lambda name: "/bin/sh" if name == "sh" else None)
+    assert shellenv.bash() == "/bin/sh"
+    monkeypatch.setattr(shellenv.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shellenv.os, "name", "posix")
+    assert shellenv.bash() is None
+
+
+def test_windows_is_refused_only_without_a_posix_shell(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli.shellenv, "bash", lambda: None)
+    assert cli._no_posix_shell() is True
+    assert cli.main(["web"]) == 2
+    assert "needs a POSIX shell (bash)" in capsys.readouterr().err
+    monkeypatch.setattr(cli.shellenv, "bash", lambda: "/usr/bin/bash")
+    assert cli._no_posix_shell() is False
+
+
 def test_undecided_folder_does_not_load_agents_md_or_project_skills(tmp_path, monkeypatch, capsys):
     work = tmp_path / "untrusted-repo"
     work.mkdir()
@@ -202,6 +222,7 @@ def test_wsclient_connect_proxy_and_responses_fallback_on_network_error(tmp_path
 
 
 # ---- 4. Concurrency lock, Content-Length validation, timeout bounds ------------------------------------------------ #
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no fcntl.flock; locks are POSIX-only")
 def test_session_lock_rejects_concurrent_writer(tmp_path):
     h = make_session(tmp_path, "http://127.0.0.1:1")
     a1, a2 = runtime.Agent(h), runtime.Agent(h)
@@ -316,6 +337,7 @@ def test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_tras
     assert not unmounted.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no fcntl.flock; trash skips the cross-process check")
 @pytest.mark.parametrize("has_lock_file", [True, False], ids=["ran", "never-ran"])
 def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, isolated_home, monkeypatch):
     import fcntl

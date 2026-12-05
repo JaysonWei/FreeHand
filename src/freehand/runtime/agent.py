@@ -88,6 +88,28 @@ NON_RETRYABLE_CODES = {
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 
+
+def kill_tree(proc: subprocess.Popen, sig: int | None = None) -> None:
+    """End *proc* and what it started. Windows has neither process groups nor os.killpg, so it uses taskkill.
+
+    *sig* None means SIGKILL: Windows' signal module has no SIGKILL, so it cannot be a default argument.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL if sig is None else sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
     return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
 
@@ -798,10 +820,7 @@ class Agent:
             self._cancel.set()
             proc, resp, abort = self._proc, self._resp, self._abort
         if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            kill_tree(proc)
         if abort is not None:
             try:
                 abort()
@@ -1506,7 +1525,7 @@ class Agent:
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
-        shell = shutil.which("bash") or shutil.which("sh") or "bash"
+        shell = _shellenv.bash() or "bash"
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
@@ -1517,26 +1536,17 @@ class Agent:
                 self._proc = p
                 cancelled = self._cancel.is_set()
             if cancelled:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                kill_tree(p)
             killed = False
             try:
                 rc = p.wait(timeout=timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                kill_tree(p)
                 p.wait()
                 raise
             except subprocess.TimeoutExpired:
                 killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                kill_tree(p)
                 rc = p.wait()
             finally:
                 with self._cancel_lock:

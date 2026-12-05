@@ -15,7 +15,7 @@ from typing import Any
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, shellenv
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -1073,12 +1073,18 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def _no_posix_shell() -> bool:
+    """Windows itself works; the bash tool needs a POSIX shell, which Git for Windows provides."""
+    return sys.platform == "win32" and shellenv.bash() is None
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
-    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
+    if _no_posix_shell() and not any(a in ("-h", "--help", "--version") for a in raw):
         print(
-            "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
-            "Run Freehand inside WSL2 instead:\n"
+            "Freehand needs a POSIX shell (bash) for the commands the model runs.\n"
+            "On Windows, install Git for Windows (it includes Git Bash) and start Freehand from Git Bash, or\n"
+            "run Freehand inside WSL2:\n"
             "  1. PowerShell: wsl --install\n"
             "  2. Inside WSL2: "
             "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh",

@@ -6,11 +6,33 @@ for people who ask for that, so the model does not see them in a command's outpu
 from __future__ import annotations
 
 import fnmatch
+import os
+import shutil
 from typing import Any
 
 CORE_ENV = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER", "TZ",
             "FREEHAND_HOME", "FREEHAND_SESSION"}
 DEFAULT_ENV_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*")
+
+
+def bash() -> str | None:
+    """The POSIX shell commands run in: bash or sh from PATH, else Git for Windows' own install locations.
+
+    The desktop app can be started from Explorer, where PATH lacks Git's bin directory; commands still need bash.
+    """
+    for name in ("bash", "sh"):
+        found = shutil.which(name)
+        if found:
+            return found
+    if os.name == "nt":
+        bases = (os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"))
+        for base in bases:
+            if base:
+                for rel in ("Git/bin/bash.exe", "Git/usr/bin/bash.exe"):
+                    candidate = os.path.join(base, rel)
+                    if os.path.isfile(candidate):
+                        return candidate
+    return None
 
 
 def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) -> dict[str, str]:
