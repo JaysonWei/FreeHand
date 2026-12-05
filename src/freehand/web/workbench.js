@@ -114,6 +114,9 @@
     return result;
   };
   const connectionChecks = new Map();
+  // the saved model list a connection is being edited to: ticking a checklist row edits only this map, so the
+  // page is not redrawn (focus and scroll stay) and drafts of other connections are never touched
+  const modelListDrafts = new Map();
   const updateConnectionChecks = () => document.querySelectorAll("[data-connection-check]")
     .forEach((node) => node.updateCheck());
   const discoveryMessage = (error) => {
@@ -1318,7 +1321,8 @@
       const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
         || (serviceOf(p)?.id === "chatgpt");
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
-        : signs(p) ? ["warn", tr("Needs you to sign in", "需要登录")] : ["warn", tr("Needs an API key", "需要 API 密钥")];
+        : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
+          : ["warn", tr("Needs an API key", "需要 API 密钥")];
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
         await loadOverview();
@@ -1430,6 +1434,11 @@
               "用你的 ChatGPT 订阅登录后即可使用。"), button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); })), "ink"));
           }
+          // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
+          if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
+            p.credential?.ready ? tr("Found on this computer.", "已在本机找到。")
+              : tr("Run `gcloud auth application-default login`, and install freehand-ai[vertex].",
+                "请运行 `gcloud auth application-default login`，并安装 freehand-ai[vertex]。"));
           const box = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
           box.autocomplete = "new-password";
           box.setAttribute("aria-label", "API key");
@@ -1461,7 +1470,7 @@
         const picker = select([], "");
         picker.setAttribute("aria-label", tr("Model", "模型"));
         const fillPicker = () => {
-          const names = [...new Set([currentModel, ...(listed || [])].filter(Boolean))];
+          const names = [...new Set([currentModel, ...(p.models || listed || [])].filter(Boolean))];
           picker.replaceChildren();
           const option = (value, label) => { const o = el("option", "", label); o.value = value; o.title = value;
             picker.append(o); };
@@ -1501,24 +1510,160 @@
         const modelDetail = el("span");
         modelCard.querySelector(".what").append(modelDetail);
         rows.push(modelCard);
+        // Models: the list this connection's pickers offer. Saved names and names the last check found are shown
+        // (plus names typed below); ticking only edits a per-connection draft, so nothing is fetched or redrawn.
+        const modelsCard = sub(tr("Model list", "模型列表"), "");
+        modelsCard.classList.add("model-list-card");
+        const modelStatus = el("span", "model-list-status");
+        modelStatus.setAttribute("role", "status");
+        modelsCard.querySelector(".what").append(modelStatus);
+        const modelFilter = textBox("", "search", tr("Filter models", "筛选模型"));
+        modelFilter.setAttribute("aria-label", tr("Filter models", "筛选模型"));
+        modelFilter.hidden = true;
+        const addBox = textBox("", "text", tr("Add model ID", "添加模型 ID"));
+        addBox.setAttribute("aria-label", tr("Add model ID", "添加模型 ID"));
+        const checklist = el("div", "model-checklist");
+        const modelListDraft = () => {
+          let draft = modelListDrafts.get(p.id);
+          if (!draft) {
+            draft = { checked: new Set(p.models || []), added: [] };
+            modelListDrafts.set(p.id, draft);
+          }
+          return draft;
+        };
+        // the candidates in the checklist's own order (default, saved, discovered, typed), independent of the
+        // filter: saving and the limit checks use the same order the rows are shown in
+        const candidateNames = () => [...new Set([...(currentModel ? [currentModel] : []), ...(p.models || []),
+          ...(listed || []), ...(modelListDrafts.get(p.id)?.added || [])])];
+        const saveList = button(tr("Save list", "保存列表"), async () => {
+          const draft = modelListDrafts.get(p.id);
+          const checked = draft ? draft.checked : new Set(p.models || []);
+          const names = candidateNames().filter((name) => name === currentModel || checked.has(name));
+          await post("connection", { operation: "models", id: p.id, models: names });
+          await loadOverview();
+          view.models = null;              // the composer's next open starts from the new list, not the old one
+          if (!view.session) drawModel();
+          data = await request("connections");
+          modelListDrafts.delete(p.id);
+          if (active(body)) draw();
+          toast(tr("Model list saved", "模型列表已保存"));
+        }, "ink");
+        const useService = button(tr("Use the service's list", "使用服务列表"), async () => {
+          await post("connection", { operation: "models", id: p.id, models: [] });
+          await loadOverview();
+          view.models = null;
+          if (!view.session) drawModel();
+          data = await request("connections");
+          modelListDrafts.delete(p.id);
+          if (active(body)) draw();
+          toast(tr("Saved list removed; pickers ask the service again",
+            "已移除保存列表；选择器将重新询问服务"));
+        });
+        const updateSaveButton = () => {
+          const draft = modelListDrafts.get(p.id);
+          const checked = draft ? draft.checked : new Set(p.models || []);
+          const names = candidateNames().filter((name) => name === currentModel || checked.has(name));
+          let reason = "";
+          if (!names.length) {
+            reason = tr("Tick the models to offer — up to 1000.",
+              "勾选要提供的模型 —— 最多 1000 个。");
+          } else if (names.length > 1000) {
+            reason = tr(`At most 1000 models; ${names.length} are ticked.`,
+              `最多 1000 个模型；已勾选 ${names.length} 个。`);
+          } else if (names.some((name) => name.length > 1000)) {
+            reason = tr("Each model ID is at most 1000 characters.", "每个模型 ID 最多 1000 个字符。");
+          } else if (JSON.stringify(names).length > 100000) {
+            reason = tr("The list is too large to save.", "列表过大，无法保存。");
+          }
+          saveList.disabled = Boolean(reason);
+          saveList.title = reason;
+          // button() re-enables its node after a run, so this must run on every draw, not before a click
+          useService.disabled = !p.models?.length;
+          useService.title = p.models?.length ? ""
+            : tr("No saved list to remove", "没有可移除的已保存列表");
+        };
+        const drawModelsList = () => {
+          const discovered = new Set(listed || []);
+          const saved = new Set(p.models || []);
+          const draft = modelListDrafts.get(p.id);
+          const typed = draft ? [...draft.added] : [];
+          const all = candidateNames();
+          const query = modelFilter.value.trim().toLowerCase();
+          // a check that finishes while the person ticks must not drop their place
+          const focusedName = checklist.contains(document.activeElement)
+            ? document.activeElement.closest(".model-checklist-row")?.querySelector("input")?.dataset.name : null;
+          const checklistScroll = checklist.scrollTop;
+          checklist.replaceChildren();
+          for (const name of all.filter((n) => !query || n.toLowerCase().includes(query))) {
+            const row = el("label", "model-checklist-row");
+            const box = el("input");
+            box.type = "checkbox";
+            box.dataset.name = name;
+            const isDefault = name === currentModel;
+            box.checked = isDefault || (draft ? draft.checked.has(name) : saved.has(name));
+            box.disabled = isDefault;    // the composer shows the in-use model only when the list has it
+            box.addEventListener("change", () => {
+              const d = modelListDraft();
+              if (box.checked) d.checked.add(name); else d.checked.delete(name);
+              updateSaveButton();
+            });
+            row.append(box, el("span", "model-checklist-name", name));
+            if (saved.has(name)) row.append(el("span", "model-checklist-mark", tr("saved", "已保存")));
+            if (listed && !discovered.has(name) && !typed.includes(name)) {
+              row.append(el("span", "model-checklist-mark", tr("not listed by the service", "服务未列出")));
+            }
+            checklist.append(row);
+          }
+          if (focusedName) {
+            [...checklist.querySelectorAll(".model-checklist-row input")]
+              .find((b) => b.dataset.name === focusedName)?.focus();
+            checklist.scrollTop = checklistScroll;
+          }
+          modelFilter.hidden = all.length <= 10;
+          modelStatus.textContent = saved.size
+            ? tr(`Saved list: ${saved.size} models — pickers use it without asking the service`,
+              `已保存列表：${saved.size} 个模型 —— 选择器无需询问服务即可使用`)
+            : tr("No saved list — pickers ask the service", "没有已保存列表 —— 选择器会询问服务");
+          updateSaveButton();
+        };
+        const addName = button(tr("Add", "添加"), () => {
+          const name = addBox.value.trim();
+          if (!name) return;
+          const draft = modelListDraft();
+          if (!draft.added.includes(name)) { draft.added.push(name); draft.checked.add(name); }
+          addBox.value = "";
+          drawModelsList();
+        });
+        modelFilter.addEventListener("input", drawModelsList);
+        addBox.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") { event.preventDefault(); addName.click(); }
+        });
+        const modelTools = el("div", "model-list-tools");
+        modelTools.append(modelFilter, addBox, addName, saveList, useService);
+        modelsCard.append(modelTools, checklist);
+        drawModelsList();
         const updateModels = (check) => {
           listed = check?.models;
           const selected = picker.value;
           fillPicker();
           if ([...picker.options].some((o) => o.value === selected)) picker.value = selected;
-          const detail = modelsView.pendingDefault === p.id && !listed?.length
+          const offered = p.models?.length ? p.models : listed;
+          const detail = modelsView.pendingDefault === p.id && !offered?.length
             ? tr("Choose a model to start using this connection.", "选择一个模型后即可开始使用这个连接。")
             : check?.pending ? tr("Loading the models this service offers…", "正在读取这个服务提供的模型…")
-              : !listed?.length ? tr("Choose Other model to type a model ID.", "可选“其他模型…”手动填写模型 ID。")
+              : !offered?.length
+                ? tr("Choose Other model to type a model ID.", "可选“其他模型…”手动填写模型 ID。")
                 : tr("Pick one, or choose Other model to type one.", "选择一个，或选“其他模型…”手动填写。");
           modelDetail.textContent = detail;
-          if (listed?.length && modelsView.pendingDefault === p.id && !p.config.model && selected !== "\u0000other") {
-            guard(() => choose(listed[0]))();
+          if (offered?.length && modelsView.pendingDefault === p.id && !p.config.model && selected !== "\u0000other") {
+            guard(() => choose(offered[0]))();
           }
+          if (!check?.pending) drawModelsList();   // a pending re-check must not rebuild under a ticking finger
         };
         const checkCard = connectionCheckCard(p.id, sid, () => !editingKey, updateModels);
         checkCard.classList.add("conn-sub");
         rows.push(checkCard);
+        rows.push(modelsCard);
         if (p.credential?.ready && !connectionChecks.has(p.id)) checkConnection(p.id, sid);
         // effort in three steps, with the model's own default first
         const efforts = [["", tr("Default", "默认")], ["low", tr("Low", "低")], ["medium", tr("Medium", "中")],
@@ -1564,7 +1709,9 @@
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
-                : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口") : tr("API key", "API 密钥");
+                : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
+                  : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
+                    : tr("API key", "API 密钥");
             const words = el("span", "words");
             words.append(el("b", "", preset.id === "chatgpt" ? "ChatGPT" : preset.name.replace(/ \(local\)$/, "")),
               el("span", "", hint));
@@ -1607,6 +1754,27 @@
           rows.push(card(tr("Address", "地址"), tr("Where it runs on this computer.", "它在本机运行的地址。"),
             fieldsOf.api_base));
         }
+        // what a service's address leaves open (Amazon Bedrock's region, an Azure resource), and the name Azure
+        // calls a model by: asked here and filled in when the connection is added
+        const placeNames = { region: [tr("Region", "区域"), tr("Where your account's models are enabled, like us-east-1.",
+          "账户中模型已启用的区域，例如 us-east-1。")], resource: [tr("Resource", "资源名"),
+          tr("Your resource's name, as it appears in its endpoint address.", "资源名称，即端点地址中的那一段。")],
+          project: [tr("Project", "项目"), tr("Your Google Cloud project's ID, as `gcloud config get project` shows it.",
+            "Google Cloud 项目 ID，即 `gcloud config get project` 显示的值。")] };
+        const places = Object.entries(preset.places || {}).map(([place, spec]) => {
+          const [title, hint] = placeNames[place] || [place, ""];
+          const box = textBox(spec.value || "", "text", { region: "us-east-1", project: "my-project" }[place]
+            || "my-resource");
+          box.setAttribute("aria-label", title);
+          rows.push(card(title, hint, box));
+          return { place, spec, title, box };
+        });
+        const deployment = preset.deployment ? textBox(config.model || "", "text", config.model || "") : null;
+        if (deployment) {
+          deployment.setAttribute("aria-label", tr("Deployment", "部署名"));
+          rows.push(card(tr("Deployment", "部署名"), tr("The name the model was given when it was deployed.",
+            "部署模型时为它起的名称。"), deployment));
+        }
         const key = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
         key.autocomplete = "new-password";
         key.setAttribute("aria-label", "API key");
@@ -1617,6 +1785,9 @@
             "本机已有这个服务的密钥，留空即可使用。") : tr(`From your ${name || "service"} account.`,
             `在你的 ${name || "服务"} 账户中获取。`), key));
         }
+        // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
+        if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
+          preset.signin || tr("Found on this computer; requests are signed with it.", "已在本机找到，请求将用它签名。")));
         let asDefault = true;
         rows.push(card(tr("Use for new conversations", "用于新会话"), "", toggle(true, (on) => { asDefault = on; },
           tr("Use for new conversations", "用于新会话"))));
@@ -1628,6 +1799,20 @@
         };
         const create = async () => {
           for (const [k, node] of Object.entries(fieldsOf)) config[k] = node.value.trim() || config[k] || null;
+          if (places.length) {
+            let address = preset.address;
+            for (const { place, spec, title, box } of places) {
+              const value = box.value.trim();
+              if (!new RegExp(`^(?:${spec.pattern})$`).test(value)) throw new Error(tr(`Enter ${spec.what}.`,
+                `请填写有效的${title}。`));
+              address = address.replace(`{${place}}`, value);
+            }
+            config.api_base = address;
+          }
+          if (deployment) {
+            if (!deployment.value.trim()) throw new Error(tr("Enter the deployment's name.", "请填写部署名。"));
+            config.model = deployment.value.trim();
+          }
           if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
@@ -1884,7 +2069,8 @@
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
-        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["none", tr("No authentication", "无需认证")]],
+        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
+        ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
       const fields = {};

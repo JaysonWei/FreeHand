@@ -46,7 +46,7 @@ from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, im
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model whose levels are not known
 # the commands as /help groups them; the `/` menu lists them in this order
 COMMAND_GROUPS = [
     ("Conversation", {
@@ -67,7 +67,7 @@ COMMAND_GROUPS = [
     }),
     ("Model", {
         "/model": "switch the model",
-        "/effort": "reasoning effort: low, medium, high, xhigh or max",
+        "/effort": "reasoning effort, among those the model takes",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
     ("Setup", {
@@ -1606,7 +1606,8 @@ class Interactive:
             sys.stdout.flush()
         self.banner()
         self.refresh_models_later()
-        warm_models(self.agent.cfg)                  # /model and Alt-P then open at once
+        if connections.saved_models(self.agent.cfg) is None:
+            warm_models(self.agent.cfg)              # /model and Alt-P then open at once
         self.prompt = self.make_prompt()
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
@@ -2329,23 +2330,37 @@ class Interactive:
                         self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
                                  "was converted and earlier reasoning left out.", "dim")
             if arg:
+                effort = self.agent.cfg.get("reasoning_effort")
                 self.set_config("model", arg)
                 for key, value in session.model_changes(self.agent.cfg, arg).items():
                     self.set_session_config(key, value)
                 self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
                 self.set_session_config("context_window", self.agent.cfg["context_window"])
+                offered = session.model_efforts(self.agent.cfg)
+                if self.agent.cfg.get("reasoning_effort") != effort and offered:
+                    self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
+                             f"{effort_label(self.agent.cfg.get('reasoning_effort'), offered)} "
+                             f"({arg} takes {efforts_text(offered)})", "dim")
             self.say(f"Model: {self.agent.cfg['model']}")
         elif cmd == "/effort":
+            offered = session.model_efforts(self.agent.cfg)
+            model = self.agent.cfg.get("model")
+            if not offered:
+                self.say(f"The reasoning effort of {model} cannot be set.", "dim")
+                return None
+            if arg == "off" or (arg == "on" and offered == ["none", "high"]):    # the names the picker shows
+                arg = "none" if arg == "off" else "high"
             if not arg:
                 current = str(self.agent.cfg.get("reasoning_effort"))
-                pick = self.select("Reasoning effort", [(e, "current" if e == current else "") for e in EFFORTS],
-                                   initial=EFFORTS.index(current) if current in EFFORTS else 2, filterable=False)
-                arg = EFFORTS[pick] if pick is not None else ""
-            if arg in EFFORTS:
+                pick = self.select("Reasoning effort", [(effort_label(e, offered), "current" if e == current else "")
+                                                        for e in offered],
+                                   initial=offered.index(current) if current in offered else 0, filterable=False)
+                arg = offered[pick] if pick is not None else ""
+            if arg in offered:
                 self.set_config("reasoning_effort", arg)
             elif arg:
-                self.say(f"effort must be one of {', '.join(EFFORTS)}", "err")
-            self.say(f"Reasoning effort: {self.agent.cfg.get('reasoning_effort')}")
+                self.say(f"{model} takes the effort {efforts_text(offered)}", "err")
+            self.say(f"Reasoning effort: {effort_label(self.agent.cfg.get('reasoning_effort'), offered)}")
         elif cmd == "/thinking":
             modes = Renderer.THINKING
             if not arg:
@@ -2481,14 +2496,19 @@ class Interactive:
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
         if pick == 3:
-            other = [k for k in cli.KEY_SERVICES if k not in ("openai", "anthropic")]
-            rows = [(cli.KEY_SERVICES[k][0], str(session.SERVICES.get(k, {}).get("model") or "")) for k in other]
+            other = [k for k in (*cli.KEY_SERVICES, *cli.GOOGLE_SERVICES) if k not in ("openai", "anthropic")]
+            rows = [((cli.KEY_SERVICES.get(k) or cli.GOOGLE_SERVICES[k])[0],
+                     str(session.SERVICES.get(k, {}).get("model") or "")) for k in other]
             rows.append(("A gateway or a local server", "LiteLLM, Ollama, vLLM: how to set one up"))
-            got = self.select("Which service?", rows, subtitle="Its API key is asked for next and kept in auth.json.")
+            got = self.select("Which service?", rows, subtitle="Its API key (for Vertex AI, the project) is asked for "
+                                                               "next; a key is kept in auth.json.")
             if got is None:
                 return not missing
             if got < len(other):
-                self.login_key(other[got], default=True)
+                if other[got] in cli.GOOGLE_SERVICES:
+                    self.login_google(other[got])
+                else:
+                    self.login_key(other[got], default=True)
                 return self.adopt_credentials()
             self.say("A gateway (LiteLLM, OpenRouter) or a local server (Ollama, vLLM) is named in "
                      f"{short_path(session.settings_path())}: \"api_base\" and \"provider\", or \"gateway\" for one "
@@ -2542,18 +2562,65 @@ class Interactive:
             self.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan "
                      f"usage. Manage usage: {auth.USAGE_URL}", "bold")
 
+    def ask_places(self, service: str, label: str) -> dict[str, str] | None:
+        """What the service's address leaves open (a region, a resource, a project); None when the person stops or
+        gives one that cannot be, and then nothing is saved."""
+        hints = {"region": "Where its models are called, like us-east-1 or eu-west-1.",
+                 "resource": "Your resource's name, as it appears in its endpoint address.",
+                 "project": "Your Google Cloud project's ID, as `gcloud config get project` shows it."}
+        places: dict[str, str] = {}
+        for place, offered in session.service_places(service).items():
+            answer = self.ask(f"{label} {place}", hints.get(place, ""), default=offered)
+            if answer is None:                                       # Esc: nothing asked for is saved
+                return None
+            places[place] = answer.strip()
+            problem = session.place_problem(place, places[place])
+            if problem:
+                self.say(f"{problem} Nothing was saved.", "dim")
+                return None
+        return places
+
+    def login_google(self, service: str) -> None:
+        """Point new sessions at a Vertex AI service: only its project is asked for, as requests are signed with the
+        person's Google Cloud sign-in."""
+        label, provider = cli.GOOGLE_SERVICES[service]
+        problem = auth.google_problem()
+        if problem == auth.GOOGLE_INSTALL:
+            self.say(problem, "dim")
+            return
+        places = self.ask_places(service, label)
+        if places is None:
+            return
+        dropped = session.set_default_provider(provider, session.service_settings(service, places))
+        gone = f" (removed the previous provider's {', '.join(dropped)})" if dropped else ""
+        self.say(f"New sessions use {label} in the project {places['project']}{gone}.", "ok")
+        if problem:
+            self.say(problem, "dim")
+
     def login_key(self, service: str, default: bool = False) -> None:
         """Ask for an API key without showing it and save it in auth.json: it goes from the masked field to the
         store and is never printed, logged or put in the input's history. *default*: the service was picked by
         name, so new sessions use it without a second question."""
         label, provider, name = cli.KEY_SERVICES[service]
+        places = self.ask_places(service, label)
+        if places is None:
+            return
+        preset = session.SERVICES.get(service) or {}
+        model = None
+        if preset.get("deployment"):
+            model = self.ask(f"{label} deployment name", "The name the model was given when it was deployed.",
+                             default=str(preset.get("model") or ""))
+            if not (model or "").strip():
+                return
+            model = model.strip()
         where = short_path(auth.Store().path)
         key = self.secret(f"{label} API key", f"Paste or type it; it is not shown. It is saved in {where}, which "
                                               "only your account can read.")
         if not key:
             self.say("No key given; nothing was saved.", "dim")
             return
-        said, other_default = cli.save_key(label, provider, name, key, default=default, service=service)
+        said, other_default = cli.save_key(label, provider, name, key, default=default, service=service,
+                                           places=places, model=model)
         del key
         self.say(f"{label} API key saved in {where}.", "ok")
         for line in said[1:]:
@@ -2564,10 +2631,7 @@ class Interactive:
                 ("Yes", f"new sessions use {label} and its models"),
                 ("No", f"keep the provider you have; `freehand --provider {provider}` uses this key")],
                 filterable=False) == 0:
-            preset = session.SERVICES.get(service) or {}
-            extra = {k: preset[k] for k in ("api_base", "api_key_env", "model")
-                     if k in preset and provider == providers.CHAT}
-            dropped = session.set_default_provider(str(provider), extra)
+            dropped = session.set_default_provider(str(provider), session.service_settings(service, places, model))
             where = short_path(session.settings_path())
             gone = f" (removed the previous provider's {', '.join(dropped)} from {where})" if dropped else ""
             self.say(f"New sessions use {label}{gone}.", "dim")
@@ -2838,8 +2902,12 @@ class Interactive:
             return
 
     def models(self) -> list[str]:
-        """The models to pick from. A gateway's list can take seconds: the screen says it is being fetched (and
+        """The models to pick from. A saved list is served as it is (Settings edits show at once, before the
+        per-process cache); otherwise a gateway's list can take seconds: the screen says it is being fetched (and
         what is typed meanwhile does not end up in the picker's filter); it is fetched once per API."""
+        saved = connections.saved_models(self.agent.cfg)
+        if saved is not None:
+            return list(saved)
         key = (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base"))
         if self.model_cache.get(key):
             return self.model_cache[key]
@@ -2903,6 +2971,26 @@ def list_models(cfg: dict[str, Any]) -> list[str]:
     return got
 
 
+def effort_label(effort: Any, offered: list[str]) -> str:
+    """How a level is called: "none" is thinking off, and a model that only turns thinking on or off has on/off."""
+    if effort == "none":
+        return "off"
+    return "on" if offered == ["none", "high"] and effort == "high" else str(effort)
+
+
+def efforts_text(offered: list[str]) -> str:
+    names = [effort_label(e, offered) for e in offered]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+
+
+def models_reply(cfg: dict[str, Any]) -> dict[str, Any]:
+    """A model list for the browser (the connection's saved list when it has one), with the reasoning efforts each
+    listed model takes at this service."""
+    models = offered_models(cfg)
+    return {"models": models, "current": cfg.get("model"), "models_scope": models_scope(cfg),
+            "efforts": {name: session.model_efforts(cfg, name) for name in models if isinstance(name, str)}}
+
+
 def models_now(cfg: dict[str, Any]) -> list[str]:
     """The list at once when it was fetched before (fetched again in the background when old), else fetched now."""
     hit = _models_seen.get(models_key(cfg))
@@ -2910,6 +2998,12 @@ def models_now(cfg: dict[str, Any]) -> list[str]:
         return list_models(cfg)
     warm_models(cfg)
     return list(hit[1])
+
+
+def offered_models(cfg: dict[str, Any]) -> list[str]:
+    """The models a picker offers: the connection's saved list when it has one, else discovery now."""
+    saved = connections.saved_models(cfg)
+    return list(saved) if saved is not None else models_now(cfg)
 
 
 def warm_models(cfg: dict[str, Any]) -> None:
@@ -2943,6 +3037,9 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
     if gw:                                           # every model the gateway serves, whichever API it takes
         return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
                                                     str(gw["api_base"]))]
+    if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
+        raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
+                                            "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
     official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
     if provider == "openai-responses" and official and plan_signs(cfg):
         # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s leaves a

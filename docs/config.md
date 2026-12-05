@@ -69,6 +69,18 @@ settings. The default connection cannot be deleted until another default is sele
 its saved keys (which may be shared) and existing conversations. Unsaved edits are confirmed before switching
 connections or service presets, and failed saves retain the draft and typed key.
 
+On the new-session page, the composer's model picker lists the other saved connections' models in a group under
+each connection's name; picking one there makes that connection the default, like **Make default** here, and uses
+the model for the new conversation. A connection without a default model gets the picked model saved as its
+default in the same step.
+
+**Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
+last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
+the profile's `name` and `config` in `config.json` (a `models` key), and the composer's model picker — in a
+conversation and on the new-session page — and the terminal's `/model` then offer exactly that list without asking
+the service. **Use the service's list** removes the key and pickers ask the service again; the connection check and
+**Load models** always ask the service live.
+
 **Model limits** are visible beside the model picker. Choosing or typing a known model ID fills its context
 window and output token limit from a bundled models.dev snapshot and the local metadata cache. This also works
 before a new connection is saved, without fetching a remote model list. Unknown IDs remain usable: enter the
