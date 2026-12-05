@@ -29,19 +29,20 @@ let allowedOrigin = null;                             // updated whenever keepSe
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
   if (process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  const executable = process.platform === "win32" ? "freehand.exe" : "freehand";
   if (!app.isPackaged) {
     const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
-      process.platform === "win32" ? "freehand.exe" : "freehand");
+      executable);
     try { fs.accessSync(local, fs.constants.X_OK); return local; } catch { /* use the installed CLI */ }
   }
-  const bundled = path.join(process.resourcesPath || __dirname, "freehand", "freehand");
+  const bundled = path.join(process.resourcesPath || __dirname, "freehand", executable);
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
   const chosen = readState().cli;
   if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
                 "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of dirs) {
-    const candidate = path.join(dir, "freehand");
+    const candidate = path.join(dir, executable);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;

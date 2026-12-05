@@ -76,8 +76,11 @@ async function check() {
   assert.equal(await upstream.text(), "data: hi\n");
 
   const main = fs.readFileSync(path.join(__dirname, "..", "desktop", "main.js"), "utf8");
-  const accessible = new Set(["/repo/.venv/bin/freehand", "/resources/freehand/freehand", "/installed/freehand"]);
-  const context = vm.createContext({ __dirname: "/repo/desktop", path, os, app: { isPackaged: false },
+  const accessible = new Set(["/repo/.venv/bin/freehand", "/repo/.venv/Scripts/freehand.exe",
+    "/resources/freehand/freehand", "/resources/freehand/freehand.exe",
+    "/installed/freehand", "/installed/freehand.exe"]);
+  // The simulated platforms use POSIX-style paths, so keep the test deterministic on Windows hosts.
+  const context = vm.createContext({ __dirname: "/repo/desktop", path: path.posix, os, app: { isPackaged: false },
     process: { env: { PATH: "/installed" }, platform: "darwin", resourcesPath: "/resources" },
     fs: { constants: { X_OK: 1 }, accessSync(file) { if (!accessible.has(file)) throw new Error("missing"); } },
     readState: () => ({}),
@@ -85,15 +88,25 @@ async function check() {
   vm.runInContext(main.slice(main.indexOf("function findFreehand()"), main.indexOf("const statePath =")), context);
   const cli = () => vm.runInContext("findFreehand()", context);
   assert.equal(cli(), "/repo/.venv/bin/freehand");
+  context.process.platform = "win32";
+  assert.equal(cli(), "/repo/.venv/Scripts/freehand.exe");
+  context.process.platform = "darwin";
   context.process.env.FREEHAND_BIN = "/explicit/freehand";
   assert.equal(cli(), "/explicit/freehand");
   delete context.process.env.FREEHAND_BIN;
   context.app.isPackaged = true;
   assert.equal(cli(), "/resources/freehand/freehand");
+  context.process.platform = "win32";
+  assert.equal(cli(), "/resources/freehand/freehand.exe");
+  context.process.platform = "darwin";
   context.app.isPackaged = false;
   accessible.delete("/repo/.venv/bin/freehand");
+  accessible.delete("/repo/.venv/Scripts/freehand.exe");
   accessible.delete("/resources/freehand/freehand");
+  accessible.delete("/resources/freehand/freehand.exe");
   assert.equal(cli(), "/installed/freehand");
+  context.process.platform = "win32";
+  assert.equal(cli(), "/installed/freehand.exe");
 
   let setShortcuts, remembered;
   const shortcuts = vm.createContext({ trusted: () => true, buildMenu() {},
