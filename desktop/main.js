@@ -285,7 +285,7 @@ function createWindow(url) {
       if (url.origin === allowedOrigin) remember({ session: url.hash });
     }
   });
-  win.on("closed", () => { win = null; });
+  win.on("closed", () => { win = null; notices.close(); });
 }
 
 ipcMain.handle("pick-folder", (event) => { assertTrusted(event); return pickFolder(); });
